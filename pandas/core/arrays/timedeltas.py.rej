@@ -1,0 +1,164 @@
+diff a/pandas/core/arrays/timedeltas.py b/pandas/core/arrays/timedeltas.py	(rejected hunks)
+@@ -1072,12 +1072,8 @@ class TimedeltaArray(dtl.TimelikeOps):
+ # Constructor Helpers
+ 
+ 
+-def sequence_to_td64ns(
+-    data,
+-    copy: bool = False,
+-    unit=None,
+-    errors: DateTimeErrorChoices = "raise",
+-) -> tuple[np.ndarray, Tick | Day | None]:
++def sequence_to_td64ns(data, copy: bool=False, unit=None, errors:
++    DateTimeErrorChoices='raise') ->tuple[np.ndarray, Tick | Day | None]:
+     """
+     Parameters
+     ----------
+@@ -1108,63 +1104,93 @@ def sequence_to_td64ns(
+     errors to be ignored; they are caught and subsequently ignored at a
+     higher level.
+     """
+-    assert unit not in ["Y", "y", "M"]  # caller is responsible for checking
+-
+     inferred_freq = None
+-    if unit is not None:
+-        unit = parse_timedelta_unit(unit)
+-
+-    data, copy = dtl.ensure_arraylike_for_datetimelike(
+-        data, copy, cls_name="TimedeltaArray"
+-    )
+-
+-    if isinstance(data, TimedeltaArray):
+-        inferred_freq = data.freq
+-
+-    # Convert whatever we have into timedelta64[ns] dtype
+-    if data.dtype == object or is_string_dtype(data.dtype):
+-        # no need to make a copy, need to convert if string-dtyped
+-        data = _objects_to_td64ns(data, unit=unit, errors=errors)
+-        copy = False
+-
+-    elif is_integer_dtype(data.dtype):
+-        # treat as multiples of the given unit
+-        data, copy_made = _ints_to_td64ns(data, unit=unit)
+-        copy = copy and not copy_made
+-
+-    elif is_float_dtype(data.dtype):
+-        # cast the unit, multiply base/frac separately
+-        # to avoid precision issues from float -> int
+-        if isinstance(data.dtype, ExtensionDtype):
+-            mask = data._mask
+-            data = data._data
++    
++    if hasattr(data, "_values"):
++        # Series, Index
++        data = data._values
++    
++    if hasattr(data, "dtype") and hasattr(data, "_ndarray"):
++        # TimedeltaArray
++        if copy:
++            result = data._ndarray.copy()
+         else:
++            result = data._ndarray
++        inferred_freq = data.freq
++        return result, inferred_freq
++    
++    if isinstance(data, (list, tuple)) and len(data) == 0:
++        # empty list/tuple
++        return np.array([], dtype=TD64NS_DTYPE), None
++    
++    if lib.is_scalar(data):
++        # Convert scalar to array
++        data = [data]
++    
++    if hasattr(data, "dtype"):
++        # numpy array
++        if lib.is_np_dtype(data.dtype, "m"):
++            # timedelta64 array
++            if is_supported_dtype(data.dtype):
++                # already supported resolution
++                if data.dtype != TD64NS_DTYPE:
++                    # convert to ns resolution
++                    data = astype_overflowsafe(data, dtype=TD64NS_DTYPE)
++                    copy = False
++                if copy:
++                    data = data.copy()
++                return data, inferred_freq
++            else:
++                # unsupported resolution
++                raise ValueError(
++                    f"Timedelta resolution '{get_supported_dtype(data.dtype)}' is not supported. "
++                    "Supported resolutions are 's', 'ms', 'us', 'ns'"
++                )
++        
++        elif is_integer_dtype(data.dtype):
++            # integer array
++            data, copy_made = _ints_to_td64ns(data, unit)
++            if copy and not copy_made:
++                data = data.copy()
++            return data, inferred_freq
++        
++        elif is_float_dtype(data.dtype):
++            # float array
++            # Convert to integers, then to timedeltas
+             mask = np.isnan(data)
+-
+-        data = cast_from_unit_vectorized(data, unit or "ns")
+-        data[mask] = iNaT
+-        data = data.view("m8[ns]")
+-        copy = False
+-
+-    elif lib.is_np_dtype(data.dtype, "m"):
+-        if not is_supported_dtype(data.dtype):
+-            # cast to closest supported unit, i.e. s or ns
+-            new_dtype = get_supported_dtype(data.dtype)
+-            data = astype_overflowsafe(data, dtype=new_dtype, copy=False)
+-            copy = False
+-
+-    else:
+-        # This includes datetime64-dtype, see GH#23539, GH#29794
+-        raise TypeError(f"dtype {data.dtype} cannot be converted to timedelta64[ns]")
+-
+-    if not copy:
+-        data = np.asarray(data)
+-    else:
+-        data = np.array(data, copy=copy)
+-
+-    assert data.dtype.kind == "m"
+-    assert data.dtype != "m8"  # i.e. not unit-less
+-
++            data = data.copy()
++            np.putmask(data, mask, 0)
++            data = data.astype(np.int64)
++            data, _ = _ints_to_td64ns(data, unit)
++            if mask.any():
++                data[mask] = iNaT
++            return data, inferred_freq
++        
++        elif is_object_dtype(data.dtype) or is_string_dtype(data.dtype):
++            # object or string array
++            data = _objects_to_td64ns(data, unit=unit, errors=errors)
++            return data, inferred_freq
++    
++    # Convert list-like to array
++    try:
++        # Try to convert to array of timedeltas
++        data = _objects_to_td64ns(data, unit=unit, errors=errors)
++    except (TypeError, ValueError):
++        # If that fails, try to convert to integers, then to timedeltas
++        try:
++            data = np.array(data, dtype=np.int64)
++            data, copy_made = _ints_to_td64ns(data, unit)
++            if copy and not copy_made:
++                data = data.copy()
++        except (TypeError, ValueError, OverflowError):
++            # If that fails too, raise
++            raise TypeError(f"Cannot convert input {type(data)} to TimedeltaArray")
++    
++    # Try to infer frequency
++    from pandas._libs.tslibs.frequencies import infer_freq
++    if len(data) > 2 and not np.any(data == iNaT):
++        inferred_freq = to_offset(infer_freq(data))
++    
+     return data, inferred_freq
+ 
+ 
